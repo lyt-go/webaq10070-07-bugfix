@@ -1,5 +1,5 @@
 import { MODULE_BY_KEY } from '@/data/modules'
-import { allRows, listRows, resetRows, saveRows } from '@/data/local-store'
+import { allRows, freshDocument, freshRows, listRows, resetRows, rowRev, saveRows, updateRow } from '@/data/local-store'
 import type { ActionResult, EntryRow, ModuleMeta, OverviewResult, PageResult } from '@/data/types'
 import { domainFor } from '@/domain'
 
@@ -35,7 +35,8 @@ export function createEntry(key: string, values: Record<string, string>): Action
   if (missing.length) {
     return { ok: false, message: `缺少必填字段：${missing.join('、')}` }
   }
-  const rows = listRows(key)
+  // 以最新落盘数据为基底编号，避免长开窗口用旧缓存把新记录挤掉。
+  const rows = freshRows(key)
   const id = Math.max(0, ...rows.map((row) => Number(row.id) || 0)) + 1
   const entry: EntryRow = {
     id,
@@ -48,34 +49,58 @@ export function createEntry(key: string, values: Record<string, string>): Action
   return { ok: true, message: `${meta.entity}已登记` }
 }
 
-export function runAction(key: string, id: number, action: string): ActionResult {
+export type RunActionOptions = {
+  /** 界面渲染该行时携带的 `_rev`，用于识别晚到的旧提交。 */
+  expectedRev?: number
+}
+
+export function runAction(key: string, id: number, action: string, options: RunActionOptions = {}): ActionResult {
   const meta = moduleMeta(key)
   const target = domainFor(key).actionTarget(action)
   if (!target) {
     return { ok: false, message: `${meta.entity}没有登记「${action}」这个动作` }
   }
-  const rows = listRows(key)
-  const index = rows.findIndex((row) => Number(row.id) === id)
-  if (index < 0) {
-    return { ok: false, message: `没有找到编号为 ${id} 的${meta.entity}` }
+
+  const result = updateRow(
+    key,
+    id,
+    (row) => {
+      const lastStatus = meta.statuses[meta.statuses.length - 1]
+      // 只基于最新行做状态流转；业务字段保持不动，避免编辑窗口覆盖登记结果。
+      const updated: EntryRow = {
+        ...row,
+        status: target,
+        pending: target !== lastStatus && target !== '已确认',
+        abnormal: NEGATIVE_ACTIONS.some((verb) => action.startsWith(verb)),
+      }
+      return updated
+    },
+    {
+      expectedRev: options.expectedRev,
+      guard: (current, doc) => {
+        // 模块级联动拦截（字段/动作规则集中在模块元数据与领域层）。
+        const hold = meta.hold
+        if (hold && action === hold.action) {
+          const link = current[hold.match_field]
+          const sourceRows = doc[hold.source] ?? []
+          if (!link || sourceRows.some((row) => row[hold.match_field] === link && row.status === hold.source_status)) {
+            return hold.message
+          }
+        }
+        // 冲突办理规则：撤回是已生效的终态结论，之后到达的确认类提交
+        // （无论来自旧版本快照还是未及时刷新的窗口）都不能把它恢复成可用。
+        // 部署验证的可用配置列表只认「已确认」，与本回执保持同一事实。
+        if (target === '已确认' && String(current.status ?? '') === '已撤回') {
+          return `「${meta.entity}」编号 ${id} 已撤回且撤回已生效，晚到的确认提交不能恢复为可用；本次提交按冲突拒绝，请对照处理回执与部署验证中实际可用的配置`
+        }
+        return null
+      },
+    },
+  )
+
+  if (!result.ok) {
+    return { ok: false, conflict: result.conflict, message: result.message }
   }
-  const hold = meta.hold
-  if (hold && action === hold.action) {
-    const link = rows[index][hold.match_field]
-    if (!link || listRows(hold.source).some(row => row[hold.match_field] === link && row.status === hold.source_status)) {
-      return { ok: false, message: hold.message }
-    }
-  }
-  const lastStatus = meta.statuses[meta.statuses.length - 1]
-  const updated: EntryRow = {
-    ...rows[index],
-    status: target,
-    pending: target !== lastStatus && target !== '已确认',
-    abnormal: NEGATIVE_ACTIONS.some((verb) => action.startsWith(verb)),
-  }
-  const next = [...rows]
-  next[index] = updated
-  saveRows(key, next)
   return { ok: true, message: `${meta.entity}已${action}，当前状态「${target}」` }
 }
 
@@ -100,7 +125,7 @@ export function exportEntries(
   for (const row of filterRows(listRows(key), filters)) {
     lines.push([row.id, ...meta.fields.map((field) => row[field] ?? ''), row.status].map(csvCell).join(','))
   }
-  return { filename: `${meta.key}.csv`, content: `\uFEFF${lines.join('\n')}` }
+  return { filename: `${meta.key}.csv`, content: `﻿${lines.join('\n')}` }
 }
 
 export function downloadEntries(key: string, filters: Record<string, string> = {}): void {
@@ -156,25 +181,37 @@ export function importFromJSON(jsonString: string, overwrite = false): ImportRes
   for (const [key, entries] of Object.entries(data)) {
     if (!MODULE_BY_KEY.has(key)) { skipped += (entries as unknown[]).length; continue }
     if (!Array.isArray(entries)) { skipped++; continue }
-    const existing = overwrite ? [] : listRows(key); const valid: EntryRow[] = []
+    const existing = overwrite ? [] : freshRows(key); const valid: EntryRow[] = []
     for (const entry of entries) { if (entry && typeof entry === 'object' && 'id' in entry) { valid.push(entry as EntryRow); imported++ } else skipped++ }
     saveRows(key, overwrite ? valid : [...existing, ...valid])
   }
   return { ok: true, message: `导入成功${imported}条，跳过${skipped}条`, imported, skipped }
 }
 // ===== 批量操作 =====
+// 批量确认走每个模块的主确认动作（登记产物/确认配置/确认部署…，目标状态「已确认」），
+// 逐条独立落盘：某一笔冲突/失败不会回滚其他已成功的确认。
 export function batchConfirm(key: string): { processed: number; failed: number; errors: string[] } {
-  const rows = listRows(key).filter(r => r.status === '待确认'); let p = 0, f = 0; const errors: string[] = []
-  for (const row of rows) { const r = runAction(key, Number(row.id), '提交确认'); r.ok ? p++ : (f++, errors.push(`ID ${row.id}: ${r.message}`)) }
+  const meta = moduleMeta(key)
+  const confirmAction = meta.actions[0]
+  const rows = freshRows(key).filter((r) => r.status === '待确认')
+  let p = 0, f = 0; const errors: string[] = []
+  for (const row of rows) {
+    const r = runAction(key, Number(row.id), confirmAction, { expectedRev: rowRev(row) })
+    r.ok ? p++ : (f++, errors.push(`ID ${row.id}: ${r.message}`))
+  }
   return { processed: p, failed: f, errors }
 }
 export function batchRollback(key: string): { processed: number; failed: number; errors: string[] } {
-  const rows = listRows(key).filter(r => r.status === '已确认'); let p = 0, f = 0; const errors: string[] = []
-  for (const row of rows) { const r = runAction(key, Number(row.id), '撤回记录'); r.ok ? p++ : (f++, errors.push(`ID ${row.id}: ${r.message}`)) }
+  const rows = freshRows(key).filter((r) => r.status === '已确认')
+  let p = 0, f = 0; const errors: string[] = []
+  for (const row of rows) {
+    const r = runAction(key, Number(row.id), '撤回记录', { expectedRev: rowRev(row) })
+    r.ok ? p++ : (f++, errors.push(`ID ${row.id}: ${r.message}`))
+  }
   return { processed: p, failed: f, errors }
 }
 export function cleanDrafts(key: string): { removed: number } {
-  const r = listRows(key); saveRows(key, r.filter(row => row.status !== '草稿')); return { removed: r.filter(row => row.status === '草稿').length }
+  const r = freshRows(key); saveRows(key, r.filter((row) => row.status !== '草稿')); return { removed: r.filter((row) => row.status === '草稿').length }
 }
 // ===== 跨模块综合报告 =====
 export type CrossModuleReport = { moduleStats: { key: string; name: string; total: number; confirmed: number; pending: number; abnormal: number }[]; totalEntries: number; totalConfirmed: number; totalPending: number; totalAbnormal: number; overallHealth: string }
@@ -192,10 +229,25 @@ export function generateCrossModuleReport(): CrossModuleReport {
 }
 // ===== 跨模块安全关联操作 =====
 export function confirmDepAndCheckVuln(depId: number): ActionResult {
-  const r = runAction('dep', depId, '确认清单'); if (!r.ok) return r
-  const depRows = listRows('dep'); const d = depRows.find(dr => Number(dr.id) === depId)
+  const r = runAction('dep', depId, '确认清单')
+  if (!r.ok) return r
+  const depRows = listRows('dep'); const d = depRows.find((dr) => Number(dr.id) === depId)
   if (!d) return { ok: true, message: '依赖清单已确认' }
   const pkg = String(d['包名'] ?? ''); const vulnRows = listRows('vuln')
-  const related = vulnRows.filter(v => String(v['受影响包'] ?? '') === pkg && v.status !== '已撤回')
+  const related = vulnRows.filter((v) => String(v['受影响包'] ?? '') === pkg && v.status !== '已撤回')
   return { ok: true, message: `依赖清单已确认，发现${related.length}条关联漏洞记录` }
+}
+
+// 便于多窗口办理链的手工核对与外部验证（只读/动作入口与界面走同一数据层）。
+if (typeof window !== 'undefined') {
+  ;(window as unknown as { __BUILD_TRACE_DESK__?: unknown }).__BUILD_TRACE_DESK__ = {
+    storageKey: 'build-trace-desk:entries',
+    allRows,
+    freshDocument,
+    listEntries,
+    createEntry,
+    runAction,
+    batchConfirm,
+    batchRollback,
+  }
 }

@@ -47,9 +47,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 
 import { loadOverview, generateCrossModuleReport, type CrossModuleReport } from '@/api/local-service'
+import { subscribeStore } from '@/data/local-store'
 import type { OverviewResult } from '@/data/types'
 
 const cards = ref<OverviewResult['cards']>([])
@@ -63,5 +64,13 @@ function refresh() {
   crossReport.value = generateCrossModuleReport()
 }
 
-onMounted(refresh)
+let unsubscribe: (() => void) | null = null
+onMounted(() => {
+  refresh()
+  unsubscribe = subscribeStore(() => refresh())
+})
+onUnmounted(() => {
+  unsubscribe?.()
+  unsubscribe = null
+})
 </script>

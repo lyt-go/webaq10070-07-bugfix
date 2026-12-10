@@ -31,6 +31,8 @@ export type PageResult = {
 export type ActionResult = {
   ok: boolean
   message: string
+  /** true 表示因版本过期/状态冲突被拒绝，数据未写入。 */
+  conflict?: boolean
 }
 
 export type OverviewResult = {

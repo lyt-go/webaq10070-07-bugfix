@@ -24,6 +24,21 @@
       </div>
     </header>
 
+    <div
+      v-if="receipt"
+      class="receipt-banner"
+      :class="receipt.ok ? 'receipt-ok' : 'receipt-fail'"
+      role="status"
+      aria-live="polite"
+      data-testid="action-receipt"
+      :data-ok="receipt.ok ? 'true' : 'false'"
+    >
+      <strong class="receipt-kind">{{ receipt.ok ? '办理回执' : '冲突回执' }}</strong>
+      <span class="receipt-message" data-testid="action-receipt-message">{{ receipt.message }}</span>
+    </div>
+
+    <DeployBasisPanel v-if="meta.key === 'deploy'" />
+
     <details class="cross-module-panel" v-if="crossModuleData.length">
       <summary>跨模块关联数据</summary>
       <ul class="cross-list">
@@ -106,13 +121,13 @@
 
     <footer class="page-foot">
       <span>共 {{ total }} 条{{ meta.name }}记录</span>
-      <span v-if="errorMessage" class="error-text">{{ errorMessage }}</span>
+      <span v-if="errorMessage" class="error-text" data-testid="action-error">{{ errorMessage }}</span>
     </footer>
   </section>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 
 import {
   createEntry,
@@ -124,19 +139,29 @@ import {
   batchConfirm,
   batchRollback,
 } from '@/api/local-service'
-import { listRows } from '@/data/local-store'
-import type { EntryRow } from '@/data/types'
+import { listRows, rowRev, subscribeStore } from '@/data/local-store'
+import type { ActionResult, EntryRow } from '@/data/types'
+import DeployBasisPanel from './DeployBasisPanel.vue'
 
 const props = defineProps<{ moduleKey: string }>()
 const meta = moduleMeta(props.moduleKey)
 const rows = ref<EntryRow[]>([])
 const total = ref(0)
 const errorMessage = ref('')
+const receipt = ref<ActionResult | null>(null)
 const filters = ref<Record<string, string>>({})
 const filterFields = meta.fields.slice(0, 3)
 const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
+// 其他窗口提交时仅刷新跨模块关联等派生展示；主列表仍由本页动作/重开读取，
+// 这样携带旧版本号的提交会在数据层被冲突拦截，而不是被界面自动覆盖。
+const storeTick = ref(0)
+let unsubscribeStore: (() => void) | null = null
+
+function publishReceipt(result: ActionResult): void {
+  receipt.value = { ok: result.ok, message: result.message, conflict: result.conflict }
+}
 const stats = computed(() => [
   { label: meta.metrics[0], value: total.value },
   { label: meta.metrics[1], value: rows.value.filter((row) => row.status === meta.statuses[1]).length },
@@ -156,6 +181,7 @@ const batchPending = computed(() => rows.value.filter(r => r.status === '待确�
 
 // 跨模块关联数据展示
 const crossModuleData = computed(() => {
+  void storeTick.value // 其他窗口写入后重算关联计数
   const items: { label: string; value: string }[] = []
   try {
     if (meta.key === 'dep') {
@@ -180,6 +206,15 @@ const crossModuleData = computed(() => {
     if (meta.key === 'config') {
       const envRows = listRows('env_var')
       items.push({ label: '环境变量数', value: String(envRows.length) })
+    }
+    if (meta.key === 'deploy') {
+      const configRows = listRows('config')
+      const artifactRows = listRows('artifact')
+      const availableProd = configRows.filter(
+        (r) => String(r.status ?? '') === '已确认' && (String(r['生效环境'] ?? '') === '生产环境' || String(r['生效环境'] ?? '') === '全环境'),
+      ).length
+      items.push({ label: '实际可用生产配置', value: String(availableProd) })
+      items.push({ label: '同批登记产物', value: String(artifactRows.length) })
     }
     if (meta.key === 'license') {
       const depRows = listRows('dep')
@@ -216,23 +251,38 @@ async function batchConfirmAll() {
   errorMessage.value = ''
   try {
     const result = batchConfirm(meta.key)
-    errorMessage.value = result.errors.length ? `批量确认：成功${result.processed}条，失败${result.failed}条` : `批量确认完成：处理${result.processed}条`
+    const message = result.errors.length
+      ? `批量确认：成功${result.processed}条，失败${result.failed}条；${result.errors.join('；')}`
+      : `批量确认完成：处理${result.processed}条`
+    publishReceipt({ ok: result.failed === 0, message, conflict: result.failed > 0 })
+    if (result.errors.length) errorMessage.value = message
     await reload()
-  } catch (error) { errorMessage.value = error instanceof Error ? error.message : '批量确认失败' }
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : '批量确认失败'
+    publishReceipt({ ok: false, message: errorMessage.value })
+  }
 }
 
 async function batchRollbackAll() {
   errorMessage.value = ''
   try {
     const result = batchRollback(meta.key)
-    errorMessage.value = result.errors.length ? `批量撤回：成功${result.processed}条，失败${result.failed}条` : `批量撤回完成：处理${result.processed}条`
+    const message = result.errors.length
+      ? `批量撤回：成功${result.processed}条，失败${result.failed}条；${result.errors.join('；')}`
+      : `批量撤回完成：处理${result.processed}条`
+    publishReceipt({ ok: result.failed === 0, message, conflict: result.failed > 0 })
+    if (result.errors.length) errorMessage.value = message
     await reload()
-  } catch (error) { errorMessage.value = error instanceof Error ? error.message : '批量撤回失败' }
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : '批量撤回失败'
+    publishReceipt({ ok: false, message: errorMessage.value })
+  }
 }
 
 function openCreate() {
   createValues.value = Object.fromEntries(meta.fields.map((field) => [field, '']))
   errorMessage.value = ''
+  receipt.value = null
   showCreate.value = true
 }
 
@@ -241,6 +291,7 @@ async function submitCreate() {
   errorMessage.value = ''
   try {
     const result = await createEntry(meta.key, createValues.value)
+    publishReceipt(result)
     if (!result.ok) throw new Error(result.message)
     showCreate.value = false
     await reload()
@@ -254,7 +305,11 @@ async function submitCreate() {
 async function runAction(action: string, row: EntryRow) {
   errorMessage.value = ''
   try {
-    const result = await applyAction(meta.key, Number(row.id), action)
+    // 带上界面快照的版本号：长开窗口里的旧提交会在数据层被识别为冲突，
+    // 不会用旧整表覆盖其他窗口已经确认的结果。
+    const expectedRev = rowRev(row)
+    const result = await applyAction(meta.key, Number(row.id), action, { expectedRev })
+    publishReceipt(result)
     if (!result.ok) throw new Error(result.message)
     await reload()
   } catch (error) {
@@ -276,5 +331,17 @@ async function reload() {
   }
 }
 
-onMounted(reload)
+onMounted(() => {
+  void reload()
+  unsubscribeStore = subscribeStore(() => {
+    // 仅驱动跨模块派生数据与（deploy 面板自行订阅）；主表保留当前办理快照，
+    // 本页动作后会立即 reload 到最新。
+    storeTick.value += 1
+  })
+})
+
+onUnmounted(() => {
+  unsubscribeStore?.()
+  unsubscribeStore = null
+})
 </script>
